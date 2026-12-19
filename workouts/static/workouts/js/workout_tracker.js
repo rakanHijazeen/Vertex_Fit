@@ -90,6 +90,35 @@
     [27, 29], [28, 30], [29, 31], [30, 32],
   ];
 
+  function getRomAndSpeedPayload(scorer) {
+    if (!scorer) return { rom: null, tempo: null, faults: [] };
+
+    const rom = scorer.lastRom || null;
+    const tempo = scorer.lastTempo || null;
+    const faults = [];
+
+    if (rom && rom.romFault && rom.romFault !== "ok" && rom.romFault !== "unknown") {
+      faults.push({
+        type: "rom",
+        code: rom.romFault,
+        cue: rom.cue || `ROM fault: ${rom.romFault}`,
+        rom_pct: rom.romPct ?? null,
+      });
+    }
+
+    if (tempo && tempo.tempoFault && tempo.tempoFault !== "ok" && tempo.tempoFault !== "isometric") {
+      faults.push({
+        type: "speed",
+        code: tempo.tempoFault,
+        cue: tempo.cue || `Tempo fault: ${tempo.tempoFault}`,
+        duration_ms: tempo.durationMs ?? null,
+        eccentric_ms: tempo.eccentricMs ?? null,
+      });
+    }
+
+    return { rom, tempo, faults };
+  }
+
   function updateFormUI(score, cues) {
     if (formScoreDisplay) {
       if (score == null) {
@@ -109,7 +138,7 @@
 
     if (formCueDisplay) {
       if (cues && cues.length > 0) {
-        formCueDisplay.textContent = `⚠️ ${cues[0]}`;
+        formCueDisplay.textContent = `⚠️ ${cues.join(" • ")}`;
         formCueDisplay.className = "text-sm font-medium text-amber-300";
       } else if (score != null) {
         formCueDisplay.textContent = "✅ Solid form!";
@@ -212,11 +241,9 @@
       this.framesSeen += 1;
       const now = performance.now();
 
-      // Primary & mirror joint tracking (supports simultaneous bilateral & alternating curls/raises)
       const primaryDone = this._stepJoint(this.primaryState, landmarks, now);
       const mirrorDone = this.mirrorState ? this._stepJoint(this.mirrorState, landmarks, now) : false;
 
-      // Update activeJoint highlight to whichever visible joint is active
       const pJoint = landmarks[this.anchorJoint];
       if (pJoint && (pJoint.visibility ?? 1) >= this.visibilityThreshold) {
         this.activeJoint = this.anchorJoint;
@@ -230,7 +257,6 @@
       }
 
       if (primaryDone || mirrorDone) {
-        // Merge simultaneous bilateral completion within 450ms into 1 rep
         if (now - this.lastGlobalRepTs > 450) {
           this.repCount += 1;
           this.lastGlobalRepTs = now;
@@ -456,14 +482,21 @@
 
       if (rawBase64.length < 100) return;
 
+      const telemetry = getRomAndSpeedPayload(dtwScorer);
+      const romSpeedCues = telemetry.faults.map((f) => f.cue);
+
       websocket.send(
         JSON.stringify({
           type: "realtime_frame",
           frame: rawBase64,
           rep_count: repCounter ? repCounter.getRepCount() : 0,
           form_score: dtwScorer ? dtwScorer.lastRepScore : null,
-          form_cues: dtwScorer ? dtwScorer.lastCues : [],
-          hold_seconds: dtwScorer && dtwScorer.isIsometric() ? Number(dtwScorer.holdSeconds.toFixed(1)) : null,
+          rom: telemetry.rom,
+          tempo: telemetry.tempo,
+          hold_seconds:
+            dtwScorer && dtwScorer.isIsometric()
+              ? Number(dtwScorer.holdSeconds.toFixed(1))
+              : null,
         })
       );
     }, 500);
@@ -520,7 +553,23 @@
           if (dtwScorer && !dtwScorer.isIsometric()) {
             const evalResult = dtwScorer.scoreCompletedRep();
             if (evalResult) {
-              updateFormUI(evalResult.score, evalResult.cues);
+              const telemetry = getRomAndSpeedPayload(dtwScorer);
+              const romSpeedCues = telemetry.faults.map((f) => f.cue);
+
+              updateFormUI(evalResult.score, romSpeedCues);
+
+              if (websocket && websocket.readyState === WebSocket.OPEN) {
+                websocket.send(
+                  JSON.stringify({
+                    type: "rep_evaluated",
+                    rep_count: repCounter.getRepCount(),
+                    score: evalResult.score,
+                    rom: evalResult.rom,
+                    tempo: evalResult.tempo,
+                    cnn_faults: []             // future 1D-CNN output goes here
+                  })
+                );
+              }
             }
           }
         },
@@ -546,12 +595,10 @@
           if (results && results.poseLandmarks) {
             const isIso = dtwScorer && dtwScorer.isIsometric();
 
-            // Dynamic exercises count reps; Isometric exercises (Plank) track hold time
             if (!isIso) {
               window.processPoseLandmarks(results.poseLandmarks);
             }
 
-            // Extract 14 scale-invariant 3D angles (passing 2D landmarks for true visibility gating)
             let currentAngles = null;
             if (results.poseWorldLandmarks && window.Biomechanics) {
               currentAngles = window.Biomechanics.extractAllAngles(
@@ -562,14 +609,15 @@
               if (isSetStarted && dtwScorer && currentAngles) {
                 const isoUpdate = dtwScorer.pushFrame(currentAngles, results.poseLandmarks);
                 if (isoUpdate) {
-                  updateFormUI(isoUpdate.score, isoUpdate.cues);
+                  const telemetry = getRomAndSpeedPayload(dtwScorer);
+                  const romSpeedCues = telemetry.faults.map((f) => f.cue);
+                  updateFormUI(isoUpdate.score, romSpeedCues);
                   const repEl = document.getElementById("repDisplay");
                   if (repEl) repEl.textContent = `${isoUpdate.holdSeconds}s`;
                 }
               }
             }
 
-            // Update Rep / Hold and Primary Joint Angle UI
             const repEl = document.getElementById("repDisplay");
             const jointEl = document.getElementById("activeJointDisplay");
             if (!isIso && repEl) {
@@ -588,7 +636,6 @@
               angleDisplay.textContent = pVal != null ? `${Math.round(pVal)}°` : "--°";
             }
 
-            // Draw skeleton overlay
             const ctx = canvasElement.getContext("2d");
             const cw = (canvasElement.width = videoElement.videoWidth || 480);
             const ch = (canvasElement.height = videoElement.videoHeight || 360);
@@ -688,6 +735,12 @@
     return repCounter ? repCounter.activeJoint : null;
   };
 
+  window.addEventListener("beforeunload", () => {
+    if (websocket && websocket.readyState === WebSocket.OPEN) {
+      websocket.close();
+    }
+  });
+
   async function uploadVideoForAnalysis(videoBlob) {
     if (!videoBlob) return;
 
@@ -735,9 +788,3 @@
     }
   }
 })();
-
-window.addEventListener("beforeunload", () => {
-  if (websocket && websocket.readyState === WebSocket.OPEN) {
-    websocket.close();
-  }
-});

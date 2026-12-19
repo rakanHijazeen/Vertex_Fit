@@ -4,6 +4,11 @@
   "mode": "isometric",
   "frames": 60,
   "primary_joint": "left_hip",
+  "mirror_pair": [
+    "left_hip",
+    "right_hip"
+  ],
+  "direction": "hold",
   "weights": {
     "left_hip": 1.0,
     "right_hip": 1.0,
@@ -16,6 +21,15 @@
     "min_knee_angle": 160.0,
     "min_torso_lean": 70.0,
     "max_torso_lean": 105.0
+  },
+  "rom_tempo": {
+    "min_rom_deg": 0.0,
+    "rep_duration_s": [
+      10.0,
+      120.0
+    ],
+    "min_eccentric_s": 0.0,
+    "min_eccentric_ratio": 0.0
   },
   "templates": [
     {
@@ -889,6 +903,12 @@
           82.18,
           82.2
         ]
+      },
+      "tempo_meta": {
+        "source_frames": 77,
+        "fps": 29.97,
+        "clip_duration_s": 2.57,
+        "sliced_rep": false
       }
     }
   ]

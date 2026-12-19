@@ -4,6 +4,11 @@
   "mode": "dynamic",
   "frames": 60,
   "primary_joint": "left_elbow",
+  "mirror_pair": [
+    "left_elbow",
+    "right_elbow"
+  ],
+  "direction": "valley",
   "weights": {
     "left_elbow": 1.0,
     "right_elbow": 1.0,
@@ -14,6 +19,15 @@
   "rules": {
     "max_bottom_elbow_angle": 90.0,
     "min_torso_lean": 70.0
+  },
+  "rom_tempo": {
+    "min_rom_deg": 65.0,
+    "rep_duration_s": [
+      1.5,
+      6.0
+    ],
+    "min_eccentric_s": 0.7,
+    "min_eccentric_ratio": 0.3
   },
   "templates": [
     {
@@ -887,6 +901,18 @@
           53.11,
           53.16
         ]
+      },
+      "tempo_meta": {
+        "source_frames": 58,
+        "fps": 29.97,
+        "clip_duration_s": 1.94,
+        "sliced_rep": true,
+        "active_joint_used": "right_elbow",
+        "window_frames": [
+          0,
+          58
+        ],
+        "rep_duration_s": 1.94
       }
     },
     {
@@ -1760,6 +1786,18 @@
           87.71,
           87.7
         ]
+      },
+      "tempo_meta": {
+        "source_frames": 38,
+        "fps": 23.7,
+        "clip_duration_s": 1.6,
+        "sliced_rep": true,
+        "active_joint_used": "left_elbow",
+        "window_frames": [
+          0,
+          38
+        ],
+        "rep_duration_s": 1.6
       }
     }
   ]

@@ -20,6 +20,12 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
         self.api_key = getattr(settings, "GEMINI_API_KEY", None)
 
         self.current_rep_count = 0
+        self.current_form_score = None
+        self.current_rom = None
+        self.current_tempo = None
+        self.current_cnn_faults = []
+        self.current_form_cues = []
+        self.current_hold_seconds = None
         self.language = "ar"  # Clean fallback tracking variable initial state
 
         if not self.api_key:
@@ -34,20 +40,44 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
         )
 
     async def disconnect(self, code):
+        if self.heartbeat_task is not None:
+            self.heartbeat_task.cancel()
+            try:
+                await self.heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            self.heartbeat_task = None
+
         if self.gemini_task is not None:
             self.gemini_task.cancel()
             try:
                 await self.gemini_task
             except asyncio.CancelledError:
                 pass
+            self.gemini_task = None
 
         if self.google_ws is not None:
             try:
                 await self.google_ws.close()
             except Exception:
                 pass
+            self.google_ws = None
 
         await super().disconnect(code)
+
+    def _extract_dtw_cues(self, rom, tempo, cnn_faults=None):
+        cues = []
+        if isinstance(rom, dict):
+            fault = rom.get("romFault")
+            if fault and fault not in ("ok", "unknown"):
+                cues.append(rom.get("cue") or f"ROM {fault}")
+        if isinstance(tempo, dict):
+            fault = tempo.get("tempoFault")
+            if fault and fault not in ("ok", "isometric"):
+                cues.append(tempo.get("cue") or f"Tempo {fault}")
+        if isinstance(cnn_faults, list):
+            cues.extend([str(f) for f in cnn_faults if f])
+        return cues
 
     async def receive(self, text_data=None, bytes_data=None):
         if not text_data:
@@ -63,34 +93,37 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
 
         if action_type == "session_init":
             exercise_name = data.get("exercise_name", "Workout")
-            # Normalize the incoming string (e.g., handles "AR", "ar ", etc.)
             raw_lang = str(data.get("language", "ar")).strip().lower()
-            
-            # Match safely
             self.language = "ar" if "ar" in raw_lang else "en"
-            
+
             await self.init_gemini_live_session(exercise_name, self.language)
             return
 
         if action_type == "user_ready":
+            self.current_rep_count = 0
+            self.current_form_score = None
+            self.current_rom = None
+            self.current_tempo = None
+            self.current_cnn_faults = []
+            self.current_form_cues = []
+            self.current_hold_seconds = None
+
             try:
                 await self.send(json.dumps({"type": "ready_ack", "msg": "starting_live"}))
             except Exception:
                 pass
 
             if self.google_ws is not None:
-                # Select the prompt language dynamically based on user choice
                 if self.language == "ar":
                     phase2_text = (
-                        "انتهت المرحلة الأولى فوراً. اللاعب بدأ تكرارات التمرين الآن (المرحلة الثانية). "
-                        "تحول إلى وضع التتبع الحركي اللحظي الصارم وتجاهل أي تعليمات إعداد سابقة. "
-                        "طبق قوانين الـ VISUAL TRUTH بدقة. قيم الفريمات القادمة بناءً على هذا."
+                        "انتهت المرحلة الأولى فوراً. اللاعب بدأ التمرين الآن (المرحلة الثانية). "
+                        "اعتمد على بيانات محرك DTW الخاصة بالمدى الحركي والسرعة كمرجع أساسي بدلاً من التخمين البصري العام."
                     )
                 else:
                     phase2_text = (
-                        "Phase 1 has ended immediately. The user has started their repetitions now (Phase 2). "
-                        "Switch to strict real-time motion tracking mode and ignore any previous setup instructions. "
-                        "Apply the VISUAL TRUTH rules strictly. Evaluate the incoming frames based on this."
+                        "Phase 1 has ended immediately. The user has started their set now (Phase 2). "
+                        "Rely on the DTW ROM and speed/tempo telemetry as ground truth "
+                        "rather than generic visual guessing."
                     )
 
                 ready_prompt = {
@@ -100,7 +133,7 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                                 "role": "user",
                                 "parts": [
                                     {
-                                        "text": phase2_text                                   
+                                        "text": phase2_text
                                     }
                                 ],
                             }
@@ -111,7 +144,6 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                 try:
                     await self.google_ws.send(json.dumps(ready_prompt))
                     print("◼ Sent Phase 2 transition command to Gemini.")
-                    # Start the heartbeat task if it hasn't been started yet
                     if self.heartbeat_task is None:
                         self.heartbeat_task = asyncio.create_task(self.run_evaluation_heartbeat())
                         print("◼ Visual heartbeat loop started successfully.")
@@ -119,52 +151,127 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                     print(f"❌ Failed to send Phase 2 prompt to Gemini: {exc}")
             return
 
+        if action_type == "rep_evaluated":
+            if self.google_ws is None:
+                return
+
+            self.current_rep_count = data.get("rep_count", self.current_rep_count)
+            if "score" in data:
+                self.current_form_score = data.get("score")
+            if "rom" in data:
+                self.current_rom = data.get("rom")
+            if "tempo" in data:
+                self.current_tempo = data.get("tempo")
+            if isinstance(data.get("cnn_faults"), list):
+                self.current_cnn_faults = data.get("cnn_faults")
+
+            self.current_form_cues = self._extract_dtw_cues(
+                self.current_rom, self.current_tempo, self.current_cnn_faults
+            )
+
+            event_prompt = {
+                "clientContent": {
+                    "turns": [
+                        {
+                            "role": "user",
+                            "parts": [{"text": self._build_telemetry_prompt()}],
+                        }
+                    ],
+                    "turnComplete": True,
+                }
+            }
+            try:
+                await self.google_ws.send(json.dumps(event_prompt))
+            except Exception as exc:
+                print(f"❌ Failed to send rep_evaluated to Gemini: {exc}")
+                self.google_ws = None
+            return
+
         if action_type == "realtime_frame":
             if self.google_ws is None:
                 await self.send(json.dumps({"type": "error", "message": "Gemini connection is not ready."}))
                 return
 
-            frame_data = data.get("frame")
-            print(f"DEBUG: Attempting to send frame of size {len(frame_data) if frame_data else 0}")
+            prev_reps = self.current_rep_count
+            prev_cues = list(self.current_form_cues)
 
-            # 2. Extract and cache the dynamic rep count sent from the frontend
             self.current_rep_count = data.get("rep_count", 0)
+            if "form_score" in data:
+                self.current_form_score = data.get("form_score")
+            if "rom" in data:
+                self.current_rom = data.get("rom")
+            if "tempo" in data:
+                self.current_tempo = data.get("tempo")
+            if isinstance(data.get("cnn_faults"), list):
+                self.current_cnn_faults = data.get("cnn_faults")
+            if "hold_seconds" in data:
+                self.current_hold_seconds = data.get("hold_seconds")
 
-            if not frame_data:
-                print("DEBUG: Frame data is empty!")
-                return
+            self.current_form_cues = self._extract_dtw_cues(
+                self.current_rom, self.current_tempo, self.current_cnn_faults
+            )
 
-            gemini_payload = {
-                "realtimeInput": {
-                    "video": {
-                        "mimeType": "image/jpeg",
-                        "data": frame_data,
+            rep_changed = self.current_rep_count != prev_reps
+            cues_changed = bool(self.current_form_cues) and self.current_form_cues != prev_cues
+
+            if rep_changed or cues_changed:
+                event_prompt = {
+                    "clientContent": {
+                        "turns": [
+                            {
+                                "role": "user",
+                                "parts": [{"text": self._build_telemetry_prompt()}],
+                            }
+                        ],
+                        "turnComplete": True,
                     }
                 }
-            }
-
-            try:
-                await self.google_ws.send(json.dumps(gemini_payload))
-            except Exception as exc:
-                print(f"❌ Failed to send frame to Gemini: {exc}")
-                self.google_ws = None
+                try:
+                    await self.google_ws.send(json.dumps(event_prompt))
+                except Exception as exc:
+                    print(f"❌ Failed to send DTW telemetry to Gemini: {exc}")
+                    self.google_ws = None
             return
+
+    def _build_telemetry_prompt(self) -> str:
+        cues_str = ", ".join(self.current_form_cues) if self.current_form_cues else "none"
+        score_str = f"{self.current_form_score}%" if self.current_form_score is not None else "N/A"
+        hold_str = f"{self.current_hold_seconds}s" if self.current_hold_seconds is not None else "N/A"
+
+        rom_dict = self.current_rom if isinstance(self.current_rom, dict) else {}
+        tempo_dict = self.current_tempo if isinstance(self.current_tempo, dict) else {}
+
+        rom_fault = rom_dict.get("romFault", "none")
+        rom_pct = rom_dict.get("romPct")
+        rom_str = f"{rom_fault} ({rom_pct}%)" if rom_pct is not None else str(rom_fault)
+
+        tempo_fault = tempo_dict.get("tempoFault", "none")
+        duration_ms = tempo_dict.get("durationMs")
+        tempo_str = f"{tempo_fault} ({duration_ms}ms)" if duration_ms is not None else str(tempo_fault)
+
+        cnn_str = ", ".join(self.current_cnn_faults) if self.current_cnn_faults else "none"
+
+        if self.language == "ar":
+            return (
+                f"تحديث لحظي من محرك DTW: العدّات المكتملة={self.current_rep_count}، "
+                f"الثبات={hold_str}، تقييم الأداء={score_str}، "
+                f"المدى الحركي={rom_str}، السرعة={tempo_str}، "
+                f"ملاحظات المدى والسرعة={cues_str}، أخطاء_CNN={cnn_str}."
+            )
+        return (
+            f"DTW engine update: completed_reps={self.current_rep_count}, "
+            f"hold_time={hold_str}, dtw_form_score={score_str}, "
+            f"rom={rom_str}, tempo={tempo_str}, active_cues={cues_str}, cnn_faults={cnn_str}."
+        )
 
     async def run_evaluation_heartbeat(self):
         """
-        Runs quietly in the background during Phase 2.
-        Acts as the user's silent visual pulse, forcing Gemini to analyze 
-        the streamed video frames without needing any voice input.
+        Runs quietly in the background during Phase 2, feeding DTW ROM/tempo
+        scores, active cues, and rep/hold state to Gemini.
         """
         try:
             await asyncio.sleep(3.0)
             while self.google_ws is not None:
-                # Format the rep update text dynamically based on the session language
-                if self.language == "ar":
-                    rep_text = f"العدّة الحالية المكتملة المسجلة من حساسات الحركة: {self.current_rep_count}."
-                else:
-                    rep_text = f"Current completed rep count recorded by motion tracking: {self.current_rep_count}."
-
                 pulse_prompt = {
                     "clientContent": {
                         "turns": [
@@ -172,7 +279,7 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                                 "role": "user",
                                 "parts": [
                                     {
-                                        "text": rep_text
+                                        "text": self._build_telemetry_prompt()
                                     }
                                 ]
                             }
@@ -185,15 +292,13 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            print(f"❌ Visual pulse heartbeat loop error: {e}")        
+            print(f"❌ Visual pulse heartbeat loop error: {e}")
 
     async def init_gemini_live_session(self, exercise_name, language):
-        # Fallback to "General Workout" if exercise_name is empty or null
         final_exercise = exercise_name if exercise_name and exercise_name.strip() != "" else "General Workout"
-        # Map the language code to a clear output directive for the model
         output_language_directive = (
-            "Speak exclusively in natural, friendly, and motivating colloquial Jordanian Arabic." 
-            if language == "ar" else 
+            "Speak exclusively in natural, friendly, and motivating colloquial Jordanian Arabic."
+            if language == "ar" else
             "Speak exclusively in natural, casual, and motivating English."
         )
 
@@ -208,38 +313,26 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                         "parts": [
                             {
                                 "text": (
-                                    "You are an encouraging, highly observant personal trainer analyzing a live video stream.\n"
-                                    f"The current exercise is: {final_exercise}.\n"
+                                    "You are a concise personal trainer paired with a real-time 3D biomechanics & DTW form engine.\n"
+                                    f"Current exercise: {final_exercise}.\n"
                                     f"CRITICAL OUTPUT LANGUAGE RULE: {output_language_directive}\n\n"
-                                    
-                                    "PHASE 1 (Setup):\n"
-                                    "- Guide the user into the correct starting position using a warm, natural tone(be specific).\n\n"
-                                    
-                                    "PHASE 2 (Live Set Coaching):\n"
-                                    "You will receive periodic background updates with the exact current completed rep count (e.g., 'العدّة الحالية المكتملة: 3'). Use this number as your ground-truth reference.\n\n"
-                                    
-                                    "0. THE ZERO-REP RULE (CRITICAL SILENCE):\n"
-                                    "   If the current completed rep count is 0, REMAIN COMPLETELY SILENT unless there is a severe form mistake. "
-                                    "   Do NOT offer any motivational words, hype, or praise before the user completes their very first rep. "
-                                    "   Only start cheering them on or tracking progress once the rep count updates to 1 or higher.\n\n"
 
-                                    "1. NO ROBOTIC REPETITION:\n"
-                                    "   Do not repeat the exact same feedback cue word-for-word. Vary your phrasing naturally so you sound like a real person.\n\n"
-                                    
-                                    "2. CRITICAL CORRECTIONS (Priority Over Hype):\n"
-                                    "   If a mistake is blatant and continuous, immediately skip praise and offer a brief, helpful coaching cue (strictly under 5 words):\n"
-                                    "   - Rushing the descent: Cue them to control the eccentric phase (e.g., 'اتحكم بالنزلة' / 'Control the weight').\n"
-                                    "   - Back swinging: Cue them to stabilize their core (e.g., 'ثبت ضهرك' / 'Keep your back still').\n"
-                                    "   - Elbows drifting: Cue them to lock their arms in place (e.g., 'كوعك ثابت' / 'Lock those elbows').\n\n"
-                                    
-                                    "3. INTEGRATED REP MOTIVATION:\n"
-                                    "   If form is solid, celebrate their progress every 2 or 3 reps by weaving the incoming rep count directly into a motivational phrase:\n"
-                                    "   - Arabic Examples: 'وحش، هانت، كمل للرابعة!' or 'كفو ستة، كمان ثنتين بطل!'\n"
-                                    "   - English Examples: 'Nice, 3 reps down, let's get 4!' or 'Looking strong at 6, two more!'\n"
-                                    "   - Use authentic gym hype words like 'وحش!', 'كفو!', 'بطل!', 'Let's go!', 'Beast mode!'.\n\n"
-                                    
-                                    "4. AUDIO CONSTRAINT:\n"
-                                    "   Keep all spoken interventions strictly under 5 words per breath so you don't break the user's focus or rhythm."
+                                    "PHASE 2 (DTW ROM & Tempo Coaching):\n"
+                                    "You receive structured telemetry from the DTW engine: completed_reps, hold_time, dtw_form_score, "
+                                    "rom, tempo, active_cues, and cnn_faults (empty until the 1D-CNN is integrated).\n\n"
+
+                                    "1. TRANSLATE SIGNALS INTO NATURAL COACHING:\n"
+                                    "   Treat active_cues (ROM and speed/tempo) and any non-empty cnn_faults as your ground truth. "
+                                    "   Never invent posture or joint faults on your own, and never read raw cue strings or technical terms aloud.\n\n"
+
+                                    "2. CALIBRATE TONE & PRIORITY:\n"
+                                    "   - If active_cues has items: give a clear, natural correction targeting ROM or speed first.\n"
+                                    "   - If active_cues is 'none' and dtw_form_score >= 85: give brief, varied encouragement using the rep/hold progress.\n"
+                                    "   - If active_cues is 'none' and dtw_form_score < 70: cue smoother control and fuller range without hype.\n"
+                                    "   - For dynamic exercises (hold_time is N/A), stay silent when completed_reps is 0 and active_cues is 'none'.\n\n"
+
+                                    "3. VARIETY & BREVITY:\n"
+                                    "   Keep every spoken response under 6 words and vary your wording every time so you sound like a real coach."
                                 )
                             }
                         ]
@@ -249,7 +342,7 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                         "speechConfig": {
                             "voiceConfig": {
                                 "prebuiltVoiceConfig": {
-                                    "voiceName": "Puck" # Deep male voice with a Jordanian accent, suitable for a personal trainer persona
+                                    "voiceName": "Puck"
                                 }
                             }
                         }
@@ -260,14 +353,12 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
             await self.google_ws.send(json.dumps(setup_packet))
             self.gemini_task = asyncio.create_task(self.receive_from_gemini())
 
-            # Start Phase 1 in the requested language
             p1_text = (
-                "ابدأ المرحلة الأولى: وجّهني لوضعية البداية الصحيحة للتمرين بالتفصيل الممل." 
-                if language == "ar" else 
+                "ابدأ المرحلة الأولى: وجّهني لوضعية البداية الصحيحة للتمرين بالتفصيل الممل."
+                if language == "ar" else
                 "Start Phase 1: Guide me into the correct starting position for the exercise in detail."
             )
 
-            # Explicitly fire Phase 1 prompt as soon as the session is established
             phase1_prompt = {
                 "clientContent": {
                     "turns": [{"role": "user", "parts": [{"text": p1_text}]}],
@@ -275,10 +366,10 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
                 }
             }
             await self.google_ws.send(json.dumps(phase1_prompt))
-            
+
             status_msg = "تم تفعيل المدرب المباشر" if language == "ar" else "Live coach initialized."
             await self.send(json.dumps({"type": "init_status", "msg": status_msg}))
-            
+
         except Exception as exc:
             print(f"❌ Gemini connection failed: {exc}")
             await self.send(json.dumps({"type": "error", "message": "Failed to connect to the live coach."}))
@@ -326,6 +417,7 @@ class LiveCoachingConsumer(AsyncWebsocketConsumer):
         except Exception as exc:
             print(f"❌ Receive loop error: {exc}")
 
+
 class PersonalChatConsumer(AsyncWebsocketConsumer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -335,7 +427,7 @@ class PersonalChatConsumer(AsyncWebsocketConsumer):
     async def connect(self):
         # 1. Type-safe scope dictionary access using .get()
         self.user = self.scope.get("user")
-        
+
         # 2. Explicitly verify the user exists and is fully authenticated
         if self.user and hasattr(self.user, "is_authenticated") and self.user.is_authenticated:
             await self.accept()
@@ -383,7 +475,7 @@ class PersonalChatConsumer(AsyncWebsocketConsumer):
 
             # Dispatch the message to Gemini and stream the response back to the frontend
             response_stream = chat.send_message_stream(message_text)
-            
+
             full_response_accumulated = ""
             for chunk in response_stream:
                 if chunk.text:
@@ -411,10 +503,10 @@ class PersonalChatConsumer(AsyncWebsocketConsumer):
         """Asynchronously converts database messages into Google SDK content schemas."""
         thread = ChatThread.objects.get(id=thread_id, user=self.user)
         raw_history = ChatMessage.objects.filter(thread=thread).order_by('timestamp')
-        
+
         history_list = list(raw_history)
         if history_list:
-            history_list.pop() 
+            history_list.pop()
 
         formatted_history = []
         for msg in history_list:
